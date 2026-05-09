@@ -6,22 +6,35 @@
  * scraper. The browser connects once per search, sends a query, and disconnects.
  * The extension maintains a persistent connection and receives forwarded queries.
  *
- * Usage:
- *   npm install
- *   node server.js
- *
  * Environment variables:
- *   WS_PORT   - Port to listen on (default: 9001)
+ *   PORT      - Port to listen on (injected by Coolify, default: 3000)
+ *   WS_PORT   - Alternative port variable (default: 9001)
  */
 
 'use strict';
 
+const http               = require('http');
 const { WebSocketServer } = require('ws');
 
-const PORT = parseInt(process.env.PORT || process.env.WS_PORT || '9001', 10);
-const wss  = new WebSocketServer({ port: PORT });
+const PORT = parseInt(process.env.PORT || process.env.WS_PORT || '3000', 10);
 
 let scraper = null; // The Chrome extension connection
+
+// ── HTTP server (health check + WS upgrade) ───────────────────────────────────
+
+const server = http.createServer(function(req, res) {
+    if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', scraper: scraper ? 'connected' : 'disconnected' }));
+        return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('Airlinel WS Relay');
+});
+
+const wss = new WebSocketServer({ server });
+
+// ── WebSocket lifecycle ────────────────────────────────────────────────────────
 
 wss.on('connection', function(ws) {
 
@@ -78,8 +91,10 @@ wss.on('error', function(err) {
     log('Server error: ' + err.message);
 });
 
+server.listen(PORT, function() {
+    log('Airlinel WS relay server listening on port ' + PORT);
+});
+
 function log(msg) {
     console.log('[' + new Date().toISOString() + '] ' + msg);
 }
-
-log('Airlinel WS relay server listening on port ' + PORT);
