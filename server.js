@@ -2,9 +2,13 @@
 /**
  * Airlinel WebSocket Relay Server
  *
- * Relays search queries from the WordPress search page to the Chrome extension
- * scraper. The browser connects once per search, sends a query, and disconnects.
- * The extension maintains a persistent connection and receives forwarded queries.
+ * Relays search queries from the WordPress booking page to the Chrome extension
+ * scraper. Browser clients keep their connection open until they receive a
+ * "prices_ready" push (or the 90-second safety timeout fires).
+ *
+ * Message flow:
+ *   Browser → relay: { type: "query", ... }         → forwarded to scraper
+ *   Scraper → relay: { type: "prices_ready", ... }  → broadcast to all browsers
  *
  * Environment variables:
  *   PORT      - Port to listen on (injected by Coolify, default: 3000)
@@ -18,14 +22,15 @@ const { WebSocketServer } = require('ws');
 
 const PORT = parseInt(process.env.PORT || process.env.WS_PORT || '3000', 10);
 
-let scraper = null; // The Chrome extension connection
+let scraper   = null; // The Chrome extension connection
+const browsers = new Set(); // All non-scraper connections
 
 // ── HTTP server (health check + WS upgrade) ───────────────────────────────────
 
 const server = http.createServer(function(req, res) {
     if (req.url === '/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'ok', scraper: scraper ? 'connected' : 'disconnected' }));
+        res.end(JSON.stringify({ status: 'ok', scraper: scraper ? 'connected' : 'disconnected', browsers: browsers.size }));
         return;
     }
     res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -68,6 +73,10 @@ wss.on('connection', function(ws) {
         if (msg.type === 'query') {
             log(`Query received: "${msg.pickup}" → "${msg.dropoff}"  hash=${msg.route_hash}`);
 
+            // Track this browser connection so we can push prices_ready back
+            browsers.add(ws);
+            ws.on('close', function() { browsers.delete(ws); });
+
             if (scraper && scraper.readyState === 1 /* OPEN */) {
                 scraper.send(JSON.stringify(msg));
                 ws.send(JSON.stringify({ type: 'ack', route_hash: msg.route_hash }));
@@ -75,6 +84,18 @@ wss.on('connection', function(ws) {
             } else {
                 ws.send(JSON.stringify({ type: 'error', message: 'Scraper not connected' }));
                 log('Query dropped — scraper not connected');
+            }
+            return;
+        }
+
+        // ── Scraper signals that prices are saved ──────────────────────────
+        if (msg.type === 'prices_ready') {
+            log(`prices_ready received from scraper — hash=${msg.route_hash} — broadcasting to ${browsers.size} browser(s)`);
+            const push = JSON.stringify({ type: 'prices_ready', route_hash: msg.route_hash });
+            for (const browser of browsers) {
+                if (browser.readyState === 1 /* OPEN */) {
+                    browser.send(push);
+                }
             }
             return;
         }
